@@ -136,6 +136,138 @@ Sans ending newline."
       (insert str)
       (undo-boundary))))
 
+(ert-deftest vundo-test--truncated-before-navigation ()
+  "An undo to a discarded root must not hide the remaining edits."
+  (dolist (initial '("" "xy"))
+    (vundo-test--setup
+     (let ((buffer-undo-list t)) (insert initial))
+     (delete-region (point-min) (point-max))
+     (vundo-test--insert "ab")
+     (let ((oldest buffer-undo-list))
+       (vundo-test--insert "c")
+       (let ((last-command nil)
+             (this-command nil)
+             (pending-undo-list nil))
+         (undo 2))
+       (undo-boundary)
+       (with-current-buffer (vundo-1 (current-buffer))
+         (should (= (vundo-test--current-idx) 0)))
+       (setcdr (last buffer-undo-list (1+ (length oldest))) nil))
+     (let ((tree (vundo-1 (current-buffer))))
+       (with-current-buffer tree (vundo-backward 1))
+       (should (equal (buffer-string) "abc"))
+       (with-current-buffer tree (vundo-backward 1))
+       (should (equal (buffer-string) "ab"))
+       (with-current-buffer tree (vundo-forward 2))
+       (should (equal (buffer-string) initial))))))
+
+(ert-deftest vundo-test--truncated-during-navigation ()
+  "Undo a whole replacement even if GC detached the preceding edit."
+  (vundo-test--setup
+   (vundo-test--insert "AAA")
+   (let ((oldest buffer-undo-list))
+     (delete-region 1 4)
+     (vundo-test--insert "B" "C")
+     (with-current-buffer (vundo-1 (current-buffer))
+       (vundo-backward 1)
+       (with-current-buffer vundo--orig-buffer
+         (setcdr (last buffer-undo-list (1+ (length oldest))) nil))
+       (vundo-backward 1)
+       (with-current-buffer vundo--orig-buffer
+         (should (equal (buffer-string) "AAA")))
+       (vundo-backward 1)
+       (with-current-buffer vundo--orig-buffer
+         (should (equal (buffer-string) "")))
+       (vundo-forward 3)))
+   (should (equal (buffer-string) "BC"))))
+
+(ert-deftest vundo-test--jump-over-empty-and-position-only ()
+  "Count edits when jumping over extra boundaries and point records."
+  (vundo-test--setup
+   (vundo-test--insert "a" "b")
+   (push nil buffer-undo-list)
+   (push 1 buffer-undo-list)
+   (undo-boundary)
+   (vundo-test--insert "c")
+   (with-current-buffer (vundo-1 (current-buffer))
+     (vundo-backward 2)
+     (with-current-buffer vundo--orig-buffer
+       (should (equal (buffer-string) "a")))
+     (vundo-forward 2))
+   (should (equal (buffer-string) "abc"))))
+
+(ert-deftest vundo-test--gc-during-jump ()
+  "Keep the reverse path when GC runs during a multi-edit jump."
+  (vundo-test--setup
+   (vundo-test--insert "a" "b" "c")
+   (let ((tree (vundo-1 (current-buffer))))
+     (setq-local undo-limit 1)
+     (add-hook 'after-change-functions (lambda (&rest _) (garbage-collect)) nil t)
+     (with-current-buffer tree (vundo-backward 3))
+     (should (equal (buffer-string) ""))
+     (with-current-buffer tree (vundo-forward 3))
+     (should (equal (buffer-string) "abc")))))
+
+(ert-deftest vundo-test--failed-jump ()
+  "An invalid undo position must not leave a partial edit."
+  (vundo-test--setup
+   (vundo-test--insert "abc")
+   (push '(5 . 6) buffer-undo-list)
+   (undo-boundary)
+   (vundo-test--insert "d")
+   (let ((history buffer-undo-list))
+     (with-current-buffer (vundo-1 (current-buffer))
+       (should-error (vundo-backward 2)))
+     (should (equal (buffer-string) "abcd"))
+     (should (eq buffer-undo-list history)))))
+
+(ert-deftest vundo-test--interrupted-jump ()
+  "Cancel the whole jump when interrupted between edits."
+  (vundo-test--setup
+   (vundo-test--insert "a" "b" "c")
+   (let ((history buffer-undo-list)
+         interrupted)
+     (add-hook 'after-change-functions
+               (lambda (&rest _)
+                 (unless interrupted (setq interrupted t quit-flag t)))
+               nil t)
+     (with-current-buffer (vundo-1 (current-buffer))
+       (should (condition-case nil (progn (vundo-backward 3) nil)
+                 (quit t))))
+     (should (equal (buffer-string) "abc"))
+     (should (= (point) 4))
+     (should (eq buffer-undo-list history)))))
+
+(ert-deftest vundo-test--respect-narrowing ()
+  "Allow local undo and cancel a jump that crosses the restriction."
+  (vundo-test--setup
+   (vundo-test--insert "a" "b" "c")
+   (narrow-to-region 2 4)
+   (let ((tree (vundo-1 (current-buffer)))
+         (history buffer-undo-list)
+         (vundo-widen-on-undo nil))
+     (with-current-buffer tree
+       (should-error (vundo-stem-root) :type 'user-error)
+       (should (= (vundo-test--current-idx) 3)))
+     (should (eq buffer-undo-list history))
+     (should (equal (buffer-string) "bc"))
+     (with-current-buffer tree (vundo-backward 1))
+     (should (equal (buffer-string) "b")))))
+
+(ert-deftest vundo-test--temporary-widening ()
+  "Undo and redo outside the restriction without losing the visible text."
+  (vundo-test--setup
+   (vundo-test--insert "a" "b" "c" "d")
+   (narrow-to-region 2 3)
+   (let ((tree (vundo-1 (current-buffer)))
+         (vundo-widen-on-undo t))
+     (with-current-buffer tree (vundo-backward 1))
+     (should (equal (buffer-string) "b"))
+     (should (equal (save-restriction (widen) (buffer-string)) "abc"))
+     (with-current-buffer tree (vundo-forward 1))
+     (should (equal (buffer-string) "b"))
+     (should (equal (save-restriction (widen) (buffer-string)) "abcd")))))
+
 (defun vundo-test--exec (cmds)
   "Run commands in CMDS like interactive commands."
   (dolist (cmd cmds)

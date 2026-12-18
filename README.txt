@@ -42,6 +42,10 @@ to the buffer.  If instead you quit with q or C-g, the changes made by
 vundo are rolled back. You can set ‘vundo-roll-back-on-quit’ to nil to
 disable rolling back.
 
+In a narrowed buffer, vundo cancels moves that would change hidden
+text.  Run M-x widen in the original buffer to see the whole buffer,
+or set ‘vundo-widen-on-undo’ to t to widen temporarily for each move.
+
 You might see some green nodes in the tree, those are the buffer
 states that have been saved to disk; the last saved node is emphasized
 in bold. You can type "l" to jump to the last saved node.

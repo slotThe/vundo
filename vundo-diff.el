@@ -175,13 +175,10 @@ the original buffer name."
                      (make-temp-name (concat oname "-vundo-diff-marked"))))
        (unwind-protect
            (progn
-             (vundo--move-to-node current marked orig vundo--prev-mod-list)
+             (vundo--goto-node marked 'no-trim)
              (with-current-buffer mrkbuf
                (insert-buffer-substring-no-properties orig))
-             (vundo--refresh-buffer orig (current-buffer) 'incremental)
-             (vundo--move-to-node marked current orig vundo--prev-mod-list)
-             (vundo--trim-undo-list orig current vundo--prev-mod-list)
-             (vundo--refresh-buffer orig (current-buffer) 'incremental)
+             (vundo--goto-node current)
              (let* ((diff-use-labels nil) ; We let our cleanup handle this.
                     (a (if swapped current marked))
                     (b (if swapped marked current))

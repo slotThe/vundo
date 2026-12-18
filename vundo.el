@@ -204,6 +204,12 @@
   "If non-nil, vundo will roll back the change when it quits."
   :type 'boolean)
 
+(defcustom vundo-widen-on-undo nil
+  "If non-nil, temporarily widen the buffer when navigating undo history.
+This allows changes outside the narrowed region.  Otherwise, cancel
+any move that would cross the restriction."
+  :type 'boolean)
+
 (defcustom vundo-highlight-saved-nodes t
   "If non-nil, vundo will highlight nodes which have been saved and then modified.
 The face `vundo-saved' is used for saved nodes, except for the
@@ -482,6 +488,26 @@ order."
         (l2 (vundo--eqv-list-of m2)))
     (vundo--eqv-merge (vundo--sort-mod (cl-union l1 l2)))))
 
+(defun vundo--undo-to-root-p (mod-list idx)
+  "Check whether the undo at IDX can reverse a prefix of MOD-LIST."
+  (let ((source (vundo--master-eqv-mod-of (aref mod-list (1- idx))))
+        (balance 0)
+        (remaining 0))
+    ;; TODO LLM: match both inserted and deleted lengths across undo groups.
+    (cl-flet ((count-edit (mod direction)
+                (cl-loop for entry in (vundo-m-undo-list mod)
+                         while entry
+                         for delta = (cdr (undo-delta entry))
+                         do (cl-incf balance delta)
+                         (cl-incf remaining (* direction (abs delta))))))
+      (count-edit (aref mod-list idx) 1)
+      (cl-loop for i from 1 below idx
+               for mod = (aref mod-list i)
+               do (count-edit mod -1)
+               while (>= remaining 0)
+               thereis (and (zerop remaining) (zerop balance)
+                            (eq source (vundo--master-eqv-mod-of mod)))))))
+
 (defun vundo--build-tree (mod-list mod-hash &optional from)
   "Connect equivalent modifications and build the tree in MOD-LIST.
 MOD-HASH maps undo-lists to modifications.
@@ -504,8 +530,9 @@ If FROM non-nil, build from FROM-th modification in MOD-LIST."
                 (guard (gethash prev-undo mod-hash)))
            (let ((prev-m (gethash prev-undo mod-hash)))
              (vundo--eqv-merge-mod prev-m mod)))
-          ;; This undo undoes to root, merge with the root node.
-          ('t (vundo--eqv-merge-mod (aref mod-list 0) mod))
+          ;; TODO LLM: `t' may refer to a root discarded by GC.
+          ((and 't (guard (vundo--undo-to-root-p mod-list m)))
+           (vundo--eqv-merge-mod (aref mod-list 0) mod))
           ;; This modification either is a region-undo, nil undo, or
           ;; not an undo. We treat them the same.
           ((or 'undo-in-region 'empty _)
@@ -1096,16 +1123,6 @@ stop. Eg, (6 5 4 3). Return nil if there’s no valid route."
               (dest (cdr route)))
         (number-sequence source dest -1))))
 
-(defun vundo--list-subtract (l1 l2)
-  "Return L1 - L2.
-
-\(vundo--list-subtract \='(4 3 2 1) \='(2 1))
-=> (4 3)"
-  (let ((len1 (length l1))
-        (len2 (length l2)))
-    (cl-assert (> len1 len2))
-    (seq-subseq l1 0 (- len1 len2))))
-
 (defun vundo--sans-nil (undo-list)
   "Return UNDO-LIST sans leading nils.
 If UNDO-LIST is nil, return nil."
@@ -1125,6 +1142,26 @@ Basically, return the latest non-undo modification in MOD-LIST."
                     (setq max-node mod)))
     max-node))
 
+(defun vundo--undo-route (route mod-list)
+  "Undo the edits along ROUTE in MOD-LIST as a single operation."
+  (let ((undo-in-progress t))
+    (undo-boundary)
+    (atomic-change-group
+      (cl-loop
+       for (source stop) on route
+       while stop
+       do
+       ;; Stop at each intermediate stop along the route to
+       ;; create trim points for future undo.
+       ;; TODO LLM: GC can sever the list between cached edits.
+       (let ((inhibit-quit t))
+         (primitive-undo 1 (vundo-m-undo-list (aref mod-list source))))
+       (cl-assert (not (and (consp buffer-undo-list)
+                            (null (car buffer-undo-list)))))
+       (let ((undo-list-at-stop (vundo-m-undo-list (aref mod-list stop))))
+         (puthash buffer-undo-list (or undo-list-at-stop t) undo-equiv-table))
+       (push nil buffer-undo-list)))))
+
 (defun vundo--move-to-node (current dest orig-buffer mod-list)
   "Move from CURRENT node to DEST node by undoing in ORIG-BUFFER.
 ORIG-BUFFER must be at CURRENT state. MOD-LIST is the list you
@@ -1137,56 +1174,30 @@ This function modifies the content of ORIG-BUFFER."
   (cl-assert (not (eq current dest)))
   ;; 1. Find the route we want to take.
   (if-let* ((route (vundo--calculate-shortest-route current dest)))
-      (let* ((source-idx (car route))
-             (dest-idx (car (last route)))
-             ;; The complete undo-list that stops at SOURCE.
-             (undo-list-at-source
-              (vundo-m-undo-list (aref mod-list source-idx)))
-             ;; The complete undo-list that stops at DEST.
-             (undo-list-at-dest
-              (vundo-m-undo-list (aref mod-list dest-idx)))
-             ;; We will undo these modifications.
-             (planned-undo (vundo--list-subtract
-                            undo-list-at-source undo-list-at-dest))
-             ;; We don’t want to quit in the middle of this function.
-             (inhibit-quit t))
-        (with-current-buffer orig-buffer
-          (setq-local buffer-read-only t)
-          ;; 2. Undo. This will undo modifications in PLANNED-UNDO and
-          ;; add new entries to `buffer-undo-list'.
-          (let ((undo-in-progress t))
-            (cl-loop
-             for step = (- source-idx dest-idx)
-             then (1- step)
-             while (and (> step 0)
-                        ;; If there is a quit signal, we break the
-                        ;; loop, continue to step 3 and 4, then quits
-                        ;; when we go out of the let-form.
-                        (not quit-flag))
-             for stop = (1- source-idx) then (1- stop)
-             do
-             (progn
-               ;; Stop at each intermediate stop along the route to
-               ;; create trim points for future undo.
-               (setq planned-undo (primitive-undo 1 planned-undo))
-               (cl-assert (not (and (consp buffer-undo-list)
-                                    (null (car buffer-undo-list)))))
-               (let ((undo-list-at-stop
-                      (vundo-m-undo-list (aref mod-list stop))))
-                 (puthash buffer-undo-list (or undo-list-at-stop t)
-                          undo-equiv-table))
-               (push nil buffer-undo-list))))
-          ;; 3. Some misc work.
-          (when vundo--message
-            (message "%s -> %s Steps: %s Undo-list len: %s"
-                     (mapcar #'vundo-m-idx (vundo--eqv-list-of
-                                            (aref mod-list source-idx)))
-                     (mapcar #'vundo-m-idx (vundo--eqv-list-of
-                                            (aref mod-list dest-idx)))
-                     (length planned-undo)
-                     (length buffer-undo-list)))
-          (when-let* ((win (get-buffer-window)))
-            (set-window-point win (point)))))
+      (with-current-buffer orig-buffer
+        (let ((start (point)))
+          (condition-case err
+              (save-restriction
+                (when vundo-widen-on-undo (widen))
+                (vundo--undo-route route mod-list))
+            ((error quit)
+             (goto-char start)
+             (if (and (buffer-narrowed-p)
+                      (equal (cadr err)
+                             "Changes to be undone are outside visible portion of buffer"))
+                 (user-error
+                  "Run M-x widen in the original buffer to undo hidden changes")
+               (signal (car err) (cdr err))))))
+        (setq-local buffer-read-only t)
+        ;; 3. Some misc work.
+        (when vundo--message
+          (message "%s -> %s Steps: %s Undo-list len: %s"
+                   (mapcar #'vundo-m-idx (vundo--eqv-list-of current))
+                   (mapcar #'vundo-m-idx (vundo--eqv-list-of dest))
+                   (1- (length route))
+                   (length buffer-undo-list)))
+        (when-let* ((win (get-buffer-window)))
+          (set-window-point win (point))))
     (error "No possible route")))
 
 (defun vundo--trim-undo-list (buffer current mod-list)
@@ -1247,15 +1258,31 @@ have a route from 3 to 2 (2’->3)."
 Functions assigned to this hook are called with one argument: the
 original buffer `vundo' operates on.")
 
+(defun vundo--goto-node (dest &optional no-trim)
+  "Move to DEST and refresh the tree.
+If NO-TRIM is non-nil, keep the reverse path for `vundo-diff'."
+  (let* ((tree (current-buffer))
+         (mod-list vundo--prev-mod-list)
+         (source (vundo--current-node mod-list)))
+    (unless (eq source dest)
+      (with-current-buffer vundo--orig-buffer
+        ;; TODO LLM: keep new undo entries until the tree indexes them.
+        (let ((undo-limit most-positive-fixnum)
+              (undo-strong-limit most-positive-fixnum)
+              (vundo--message (buffer-local-value 'vundo--message tree)))
+          (vundo--move-to-node source dest (current-buffer) mod-list)
+          (let ((inhibit-quit t))
+            (unless no-trim
+              (vundo--trim-undo-list (current-buffer) dest mod-list))
+            (vundo--refresh-buffer (current-buffer) tree 'incremental)))))))
+
 (defun vundo-forward (arg)
   "Move forward ARG nodes in the undo tree.
 If ARG < 0, move backward."
   (interactive "p")
   (vundo--check-for-command
    (let ((step (abs arg)))
-     (let* ((source (vundo--current-node vundo--prev-mod-list))
-            dest
-            (this source)
+     (let* ((this (vundo--current-node vundo--prev-mod-list))
             (next (if (> arg 0)
                       (car (vundo-m-children this))
                     (vundo-m-parent this))))
@@ -1267,15 +1294,7 @@ If ARG < 0, move backward."
                         (car (vundo-m-children this))
                       (vundo-m-parent this)))
          (cl-decf step))
-       (setq dest this)
-       (unless (eq source dest)
-         (vundo--move-to-node
-          source dest vundo--orig-buffer vundo--prev-mod-list)
-         (vundo--trim-undo-list
-          vundo--orig-buffer dest vundo--prev-mod-list)
-         ;; Refresh display.
-         (vundo--refresh-buffer
-          vundo--orig-buffer (current-buffer) 'incremental))))
+       (vundo--goto-node this)))
    (run-hook-with-args 'vundo-after-undo-functions vundo--orig-buffer)))
 
 (defun vundo-backward (arg)
@@ -1299,14 +1318,7 @@ If ARG < 0, move forward."
               (new-idx (max 0 (min (+ idx arg)
                                    (1- (length siblings)))))
               (dest (nth new-idx siblings)))
-         (when (not (eq source dest))
-           (vundo--move-to-node
-            source dest vundo--orig-buffer vundo--prev-mod-list)
-           (vundo--trim-undo-list
-            vundo--orig-buffer dest vundo--prev-mod-list)
-           (vundo--refresh-buffer
-            vundo--orig-buffer (current-buffer)
-            'incremental)))))
+         (vundo--goto-node dest))))
    (run-hook-with-args 'vundo-after-undo-functions vundo--orig-buffer)))
 
 (defun vundo-previous (arg)
@@ -1333,20 +1345,12 @@ If ARG < 0, move forward."
                (next (vundo-m-parent this)))
      ;; If NEXT is nil, i.e. this node doesn’t have a parent,
      ;; do nothing.
-     (vundo--move-to-node
-      this next vundo--orig-buffer vundo--prev-mod-list)
      (setq this next
            next (vundo-m-parent this))
      (while (and next (not (vundo--stem-root-p this)))
-       (vundo--move-to-node
-        this next vundo--orig-buffer vundo--prev-mod-list)
        (setq this next
              next (vundo-m-parent this)))
-     (vundo--trim-undo-list
-      vundo--orig-buffer this vundo--prev-mod-list)
-     (vundo--refresh-buffer
-      vundo--orig-buffer (current-buffer)
-      'incremental))))
+     (vundo--goto-node this))))
 
 (defun vundo-next-root ()
   "Move to the beginning of the next stem."
@@ -1356,20 +1360,12 @@ If ARG < 0, move forward."
                ;; If NEXT is nil, i.e. this node doesn’t have a child,
                ;; do nothing.
                (next (car (vundo-m-children this))))
-     (vundo--move-to-node
-      this next vundo--orig-buffer vundo--prev-mod-list)
      (setq this next
            next (car (vundo-m-children this)))
      (while (and next (not (vundo--stem-root-p this)))
-       (vundo--move-to-node
-        this next vundo--orig-buffer vundo--prev-mod-list)
        (setq this next
              next (car (vundo-m-children this))))
-     (vundo--trim-undo-list
-      vundo--orig-buffer this vundo--prev-mod-list)
-     (vundo--refresh-buffer
-      vundo--orig-buffer (current-buffer)
-      'incremental))))
+     (vundo--goto-node this))))
 
 (defun vundo-stem-end ()
   "Move to the end of the current stem."
@@ -1379,20 +1375,12 @@ If ARG < 0, move forward."
                (next (car (vundo-m-children this))))
      ;; If NEXT is nil, i.e. this node doesn’t have a child,
      ;; do nothing.
-     (vundo--move-to-node
-      this next vundo--orig-buffer vundo--prev-mod-list)
      (setq this next
            next (car (vundo-m-children this)))
      (while (and next (not (vundo--stem-end-p this)))
-       (vundo--move-to-node
-        this next vundo--orig-buffer vundo--prev-mod-list)
        (setq this next
              next (car (vundo-m-children this))))
-     (vundo--trim-undo-list
-      vundo--orig-buffer this vundo--prev-mod-list)
-     (vundo--refresh-buffer
-      vundo--orig-buffer (current-buffer)
-      'incremental))))
+     (vundo--goto-node this))))
 
 (defun vundo-goto-last-saved (arg)
   "Go back to the first saved node prior to the current node, if any.
@@ -1403,13 +1391,7 @@ moves forward in history)."
    (if-let* ((cur (vundo--current-node vundo--prev-mod-list))
              (dest (vundo--find-last-saved cur arg)))
        (progn
-         (unless (eq cur dest)
-           (vundo--move-to-node
-            cur dest vundo--orig-buffer vundo--prev-mod-list)
-           (vundo--trim-undo-list
-            vundo--orig-buffer dest vundo--prev-mod-list)
-           (vundo--refresh-buffer
-            vundo--orig-buffer (current-buffer) 'incremental))
+         (vundo--goto-node dest)
          (message "Node saved %s"
                   (format-time-string
                    "%F %r"
